@@ -3,6 +3,11 @@
  * Twelorテーマの機能
  */
 
+// GUEST gallery integration. No keys or Google requests in WordPress.
+if (is_file(__DIR__ . '/inc/gbp-guest.php')) {
+    require_once __DIR__ . '/inc/gbp-guest.php';
+}
+
 // テーマのセットアップ
 function twelor_setup() {
     // タイトルタグのサポート

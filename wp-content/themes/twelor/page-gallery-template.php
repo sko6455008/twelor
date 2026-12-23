@@ -18,7 +18,9 @@ $sub_category = get_query_var('gallery_sub_category');
 $posts_per_page = 50;
 
 // ギャラリー投稿を取得
-$gallery_query = twelor_get_gallery_page_posts($main_category, $sub_category, $posts_per_page, $current_page);
+$gbp_guest = function_exists('NailGuestGBP\\linked_guest')
+    ? \NailGuestGBP\linked_guest($main_category, $sub_category) : null;
+$gallery_query = $gbp_guest ?: twelor_get_gallery_page_posts($main_category, $sub_category, $posts_per_page, $current_page);
 
 // 総ページ数を計算
 $total_posts = $gallery_query->found_posts;
@@ -94,6 +96,9 @@ $item_sub_category_choices = $show_item_sub_category ? twelor_get_course_choices
     <?php endif; ?>
 
     <!-- カテゴリータイトル -->
+    <?php if ($gbp_guest): ?>
+        <p><a href="<?php echo esc_url(home_url('/gallery_guest_nail/list/')); ?>">GUESTギャラリー一覧へ</a></p>
+    <?php endif; ?>
     <div class="category-title">
         <?php if ($total_pages > 0): ?>
             <div class="page-indicator">
