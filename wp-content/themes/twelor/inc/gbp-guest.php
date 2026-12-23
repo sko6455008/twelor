@@ -169,21 +169,34 @@ function feed() {
             'image' => photo($id),
         ];
     }
-    $response = new \WP_REST_Response([
+    return [
         'version' => 1, 'site' => DOMAIN, 'time' => $now,
         'overflow' => count($q->posts) > 100, 'items' => $items,
-    ]);
-    $response->header('Cache-Control', 'no-store, max-age=0, must-revalidate');
-    $response->header('X-Robots-Tag', 'noindex, nofollow');
-    return $response;
+    ];
 }
-add_action('rest_api_init', function () {
-    register_rest_route('nail-guest/v1', '/recent', [
-        'methods' => \WP_REST_Server::READABLE,
-        'permission_callback' => '__return_true',
-        'callback' => __NAMESPACE__ . '\\feed',
-    ]);
-});
+
+// A fixed, read-only public feed. No REST proxy or caller-controlled WP queries.
+// Keep the site's REST, login, XML-RPC and dashboard access policies unchanged.
+add_action('parse_request', function () {
+    $path = explode('?', $_SERVER['REQUEST_URI'] ?? '', 2)[0];
+    if ($path !== '/guest-nail-feed/') {
+        return;
+    }
+    nocache_headers();
+    header('Cache-Control: no-store, max-age=0, must-revalidate');
+    header('X-Robots-Tag: noindex, nofollow');
+    header('X-Content-Type-Options: nosniff');
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') {
+        header('Allow: GET');
+        wp_send_json(['error' => 'GET only'], 405);
+    }
+    // Apps Script appends a timestamp to prevent stale intermediary caches.
+    if (array_diff(array_keys($_GET), ['ts'])
+        || (isset($_GET['ts']) && (!is_string($_GET['ts']) || !preg_match('/^[0-9]{1,16}$/D', $_GET['ts'])))) {
+        wp_send_json(['error' => 'Invalid query'], 400);
+    }
+    wp_send_json(feed(), 200);
+}, 20);
 
 // Link from the Google "Learn more" button. Fall back to the gallery if removed.
 function linked_guest($category, $sub) {
