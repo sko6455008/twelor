@@ -255,9 +255,9 @@ try {
         }
         return sync_response(array('success' => true, 'post_id' => 12470));
     };
-    remove_action('save_post', 'wps_sync_post', 10);
+    remove_action('save_post', 'wps_sync_saved_post', 10);
     wp_update_post(array('ID' => 12470, 'post_title' => 'Latest title'));
-    add_action('save_post', 'wps_sync_post', 10, 3);
+    add_action('save_post', 'wps_sync_saved_post', 10, 3);
     wp_unschedule_event($post_retry, 'wps_sync_retry', array(12470, 'post'));
     do_action('wps_sync_retry', 12470, 'post');
     check_sync($requests[1][2]['post_title'] === 'Latest title' && count($requests) === 2, 'Cron retries the latest post and skips re-uploading a healthy image');
@@ -304,6 +304,90 @@ try {
         remove_filter('wp_insert_post_data', $throw);
     }
     check_sync(!wps_sync_is_syncing(12470), 'Receiver exception always releases the post lock');
+
+    // Simulate a busy receiver and loss of both single and recurring cron entries.
+    $requests = array();
+    $http_handler = function () {
+        $reply = sync_response(array(), 429);
+        $reply['headers']['retry-after'] = '125';
+        return $reply;
+    };
+    wps_sync_saved_post(12470, get_post(12470), true);
+    $ticket = get_post_meta(12470, '_sync_due_post', true);
+    check_sync($ticket && count($requests) === 1 && get_option('wps_sync_pause_until') >= time() + 120, '429 defers dispatch and honors Retry-After');
+    wps_sync_saved_media(12449);
+    check_sync(get_post_meta(12449, '_sync_due_media', true) && count($requests) === 1, 'Other saves during cooldown stay queued without an HTTP burst');
+    wp_clear_scheduled_hook('wps_sync_retry', array(12470, 'post'));
+    wp_clear_scheduled_hook('wps_sync_drain');
+    wps_sync_ensure_worker();
+    check_sync(wp_next_scheduled('wps_sync_drain') && !wp_next_scheduled('wps_sync_retry', array(12470, 'post')), 'Recurring worker heals its own lost schedule');
+    $requests = array();
+    $http_handler = function ($args, $url) {
+        if ($args['method'] === 'GET') {
+            return sync_response(array('success' => true, 'attachment_id' => 12449, 'ready' => true));
+        }
+        return sync_response(array('success' => true, 'attachment_id' => 12449, 'post_id' => 12470));
+    };
+    delete_option('wps_sync_pause_until');
+    $new = wps_sync_mark_pending(12470, 'post', time() - 1);
+    wps_sync_run_ticket(12470, 'post', $ticket);
+    check_sync(!$requests && get_post_meta(12470, '_sync_due_post', true) === $new, 'Stale worker cannot send a newer edit');
+    wps_sync_clear_retry(12470, 'post', $ticket);
+    check_sync(get_post_meta(12470, '_sync_due_post', true) === $new, 'A late success cannot remove a newer edit');
+    wps_sync_drain();
+    check_sync(count($requests) === 3 && !get_post_meta(12470, '_sync_due_post', true) && !get_post_meta(12449, '_sync_due_media', true), 'Lost cron entries recovered from independent database markers');
+    wps_sync_drain();
+    wps_sync_retry(12470, 'post');
+    check_sync(count($requests) === 3, 'A stale cron event cannot replay a successful post');
+    $requests = array();
+    $name = 'wps_sync_' . md5(DB_NAME . ':' . $wpdb->prefix);
+    $connection->query("SELECT GET_LOCK('$name',0)");
+    try {
+        wps_sync_saved_post(12470, get_post(12470), true);
+        check_sync(!$requests && get_post_meta(12470, '_sync_due_post', true), 'Another database connection owns the sender, so no concurrent HTTP request is made');
+    } finally {
+        $connection->query("SELECT RELEASE_LOCK('$name')");
+    }
+    wps_sync_drain();
+    check_sync(count($requests) === 2 && !get_post_meta(12470, '_sync_due_post', true), 'Busy sender leaves recoverable work');
+    $requests = array();
+    $guarded = array_replace($gallery, array('missing_guest_only' => true, 'post_status' => 'publish'));
+    $result = wps_sync_rest_post(sync_request($guarded));
+    check_sync(is_wp_error($result) && $result->get_error_code() === 'already_present' && get_the_title(12470) === 'Latest title', 'Manual recovery cannot overwrite a published gallery');
+    $guarded['id'] = 12500;
+    $result = wps_sync_rest_post(sync_request($guarded));
+    check_sync(!is_wp_error($result) && get_post_status(12500) === 'publish' && !$requests, 'Missing-only recovery inserts an absent gallery without bouncing it back');
+    $result = wps_sync_rest_post(sync_request($guarded));
+    check_sync(is_wp_error($result) && $result->get_error_code() === 'already_present', 'Duplicate manual submissions cannot overwrite the recovered gallery');
+    update_post_meta(12470, 'gallery_display_gallery', '1');
+    update_post_meta(12470, '_sync_retry_attempt', 1);
+    check_sync(wps_sync_recoverable(12470) && !wps_sync_recoverable(12500), 'Manual control only accepts a failed, unscheduled GUEST gallery');
+    check_sync(wps_sync_recover_guest(12470) && !empty($requests[1][2]['missing_guest_only']) && !wps_sync_recoverable(12470), 'Confirmed manual delivery clears its legacy failure record');
+    check_sync(!wps_sync_recover_guest(12470) && count($requests) === 2, 'Replaying the same admin action sends nothing');
+
+    // The post-new.php placeholder is safe to complete. An edited draft is not.
+    $guarded['id'] = 12501;
+    $placeholder = array('id' => 12501, 'post_type' => 'gallery', 'post_status' => 'auto-draft', 'post_title' => 'Auto Draft');
+    $result = wps_sync_rest_post(sync_request($placeholder));
+    check_sync(!is_wp_error($result) && get_post_status(12501) === 'auto-draft', 'Receiver has an auto-draft placeholder before initial publication');
+    $result = wps_sync_rest_post(sync_request($guarded));
+    check_sync(!is_wp_error($result) && get_post_status(12501) === 'publish' && (int) get_post_thumbnail_id(12501) === 12449, 'Manual recovery completes the auto-draft in place with its image');
+    $placeholder['id'] = $guarded['id'] = 12502;
+    $placeholder['post_status'] = 'draft';
+    $placeholder['post_title'] = 'Existing draft';
+    wps_sync_rest_post(sync_request($placeholder));
+    $result = wps_sync_rest_post(sync_request($guarded));
+    check_sync(is_wp_error($result) && get_the_title(12502) === 'Existing draft', 'A regular draft cannot be overwritten by recovery');
+    $requests = array();
+    $http_handler = function ($args) {
+        return $args['method'] === 'GET' ? sync_response(array('success' => true, 'attachment_id' => 12449, 'ready' => true))
+            : sync_response(array('code' => 'already_present'), 409);
+    };
+    update_post_meta(12470, '_sync_retry_attempt', 1);
+    check_sync(!wps_sync_recover_guest(12470) && wps_sync_recoverable(12470) && !wp_next_scheduled('wps_sync_retry', array(12470, 'post')), 'Rejected manual recovery does not schedule an unguarded retry');
+    wps_sync_drain();
+    check_sync(count($requests) === 2, 'Historical failures are not batch published');
+    delete_post_meta(12470, '_sync_retry_attempt');
 
     $routes = rest_get_server()->get_routes();
     $methods = array();

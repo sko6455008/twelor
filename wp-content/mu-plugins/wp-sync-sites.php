@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WordPress Sites Sync
  * Description: FascinaとTwelorのカスタム投稿タイプとメディアを双方向リアルタイム同期するプラグイン
- * Version: 1.2.0
+ * Version: 1.3.0
  * Author: Custom
  * 
  * 設定: wp-config.phpに以下を定義してください
@@ -34,16 +34,21 @@ function wps_sync_init() {
     }
     
     // 投稿の同期フック
-    add_action('save_post', 'wps_sync_post', 10, 3);
+    add_action('save_post', 'wps_sync_saved_post', 10, 3);
     add_action('delete_post', 'wps_sync_delete_post', 10, 1);
     add_action('trashed_post', 'wps_sync_delete_post', 10, 1);
     
     // メディアの同期フック
-    add_action('add_attachment', 'wps_sync_media', 10, 1);
-    add_action('edit_attachment', 'wps_sync_media', 10, 1);
+    add_action('add_attachment', 'wps_sync_saved_media', 10, 1);
+    add_action('edit_attachment', 'wps_sync_saved_media', 10, 1);
     add_action('delete_attachment', 'wps_sync_delete_media', 10, 1);
     add_action('wps_sync_retry', 'wps_sync_retry', 10, 2);
     add_action('admin_notices', 'wps_sync_admin_notice');
+    add_action('admin_menu', 'wps_sync_tools_menu');
+    add_action('admin_post_wps_sync_recover', 'wps_sync_recover_action');
+    add_filter('cron_schedules', 'wps_sync_intervals');
+    add_action('wps_sync_drain', 'wps_sync_drain');
+    wps_sync_ensure_worker();
     
     // タームの同期フック
     add_action('created_term', 'wps_sync_term', 10, 3);
@@ -107,25 +112,251 @@ function wps_sync_is_internal_meta($key) {
     return strpos($key, '_sync_') === 0 || strpos($key, '_edit_') === 0;
 }
 
-/** 送信前に再送を予約する。PHPが途中終了しても次回のWP-Cronで再試行できる。 */
-function wps_sync_schedule_retry($object_id, $type) {
-    $args = array((int) $object_id, $type);
-    if (wp_next_scheduled('wps_sync_retry', $args)) {
-        return;
+/**
+ * A pending marker belongs to one object, never to the shared WP-Cron array.
+ * The ticket changes on each save. Only the sender of that version can clear it.
+ * The marker contains no gallery data or credentials.
+ */
+function wps_sync_mark_pending($id, $type, $due) {
+    $ticket = (int) $due . ':' . wp_generate_uuid4();
+    if (!update_post_meta($id, '_sync_due_' . $type, $ticket)) {
+        error_log('WPS Sync: could not persist ' . $type . ' ID ' . (int) $id);
+        return false;
     }
-    $attempt = min(4, (int) get_post_meta($object_id, '_sync_retry_attempt', true));
-    $delays = array(60, 300, 900, 3600, 3600);
-    $scheduled = wp_schedule_single_event(time() + $delays[$attempt], 'wps_sync_retry', $args, true);
-    if (is_wp_error($scheduled) || !$scheduled) {
-        error_log('WPS Sync Error: Failed to schedule retry for ' . $type . ' ID ' . $object_id);
-        return;
-    }
-    update_post_meta($object_id, '_sync_retry_attempt', min(4, $attempt + 1));
+    return $ticket;
 }
 
-function wps_sync_clear_retry($object_id, $type) {
+function wps_sync_intervals($schedules) {
+    $schedules['wps_sync_minute'] = array('interval' => 60, 'display' => '店舗間同期（毎分）');
+    return $schedules;
+}
+
+function wps_sync_ensure_worker() {
+    if (!wp_next_scheduled('wps_sync_drain')) {
+        wp_schedule_event(time() + 60, 'wps_sync_minute', 'wps_sync_drain');
+    }
+}
+
+// One sender per WordPress database. The connection releases the lock on PHP exit.
+function wps_sync_serial($callback) {
+    global $wpdb;
+    $name = 'wps_sync_' . md5(DB_NAME . ':' . $wpdb->prefix);
+    if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $name)) !== 1) {
+        return false;
+    }
+    try {
+        wp_cache_delete('wps_sync_pause_until', 'options');
+        wp_cache_delete('notoptions', 'options');
+        if ((int) get_option('wps_sync_pause_until', 0) > time()) {
+            return false;
+        }
+        return $callback();
+    } finally {
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $name));
+    }
+}
+
+function wps_sync_saved_post($id, $post, $update) {
+    if (!in_array($post->post_type, WPS_SYNC_POST_TYPES, true) ||
+        $post->post_status === 'trash' || (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE)) {
+        return;
+    }
+    wps_sync_submit($id, 'post');
+}
+
+function wps_sync_saved_media($id) {
+    wps_sync_submit($id, 'media');
+}
+
+function wps_sync_submit($id, $type) {
+    // Do not bounce an incoming REST update back to the other shop.
+    if (wps_sync_is_syncing() && wps_sync_is_syncing($id)) {
+        return;
+    }
+    $ticket = wps_sync_mark_pending($id, $type, time());
+    if (!$ticket) {
+        wps_sync_schedule_retry($id, $type);
+        return;
+    }
+    // A simultaneous save or rate limit leaves the work for the periodic worker.
+    return wps_sync_run_ticket($id, $type, $ticket);
+}
+
+function wps_sync_run_ticket($id, $type, $ticket) {
+    return wps_sync_serial(function () use ($id, $type, $ticket) {
+        // Another PHP worker may have delivered or replaced the ticket.
+        wp_cache_delete($id, 'post_meta');
+        wp_cache_delete($id, 'posts');
+        if (get_post_meta($id, '_sync_due_' . $type, true) !== $ticket) {
+            return false;
+        }
+        $post = get_post($id);
+        if (!$post || $post->post_status === 'trash' ||
+            ($type === 'media' ? $post->post_type !== 'attachment' : !in_array($post->post_type, WPS_SYNC_POST_TYPES, true))) {
+            wps_sync_clear_retry($id, $type, $ticket);
+            return false;
+        }
+        if (wps_sync_is_syncing($id)) {
+            return false;
+        }
+        return $type === 'media' ? wps_sync_media($id) : wps_sync_post($id, $post, true);
+    });
+}
+
+function wps_sync_drain() {
+    global $wpdb;
+    // Only new, explicitly queued work. Never backfill historical galleries.
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT post_id, meta_key, meta_value FROM {$wpdb->postmeta}
+         WHERE meta_key IN ('_sync_due_post','_sync_due_media')
+         AND CAST(SUBSTRING_INDEX(meta_value, ':', 1) AS UNSIGNED) <= %d
+         ORDER BY meta_value, post_id LIMIT 6", time()
+    ));
+    $start = time();
+    foreach ($rows as $i => $row) {
+        if (time() - $start >= 18 || (int) get_option('wps_sync_pause_until', 0) > time()) {
+            break;
+        }
+        if ($i) {
+            sleep(1);
+        }
+        $type = $row->meta_key === '_sync_due_media' ? 'media' : 'post';
+        wps_sync_run_ticket((int) $row->post_id, $type, $row->meta_value);
+    }
+}
+
+function wps_sync_schedule_retry($object_id, $type) {
+    $args = array((int) $object_id, $type);
+    $key = '_sync_due_' . $type;
+    $old = get_post_meta($object_id, $key, true);
+    $due = wp_next_scheduled('wps_sync_retry', $args);
+    if (!$due || $due <= time()) {
+        $attempt = min(4, max(0, (int) get_post_meta($object_id, '_sync_retry_attempt', true)));
+        $delays = array(60, 300, 900, 3600, 3600);
+        $due = time() + $delays[$attempt];
+        update_post_meta($object_id, '_sync_retry_attempt', min(4, $attempt + 1));
+        // Fast wake-up only. The database marker survives a lost cron entry.
+        wp_schedule_single_event($due, 'wps_sync_retry', $args);
+    }
+    $ticket = $due . ':' . wp_generate_uuid4();
+    if (!update_post_meta($object_id, $key, $ticket, $old)) {
+        error_log('WPS Sync: retry marker changed for ' . $type . ' ID ' . (int) $object_id);
+    }
+    return $ticket;
+}
+
+function wps_sync_clear_retry($object_id, $type, $ticket = '') {
+    $key = '_sync_due_' . $type;
+    if ($ticket !== '' && !delete_post_meta($object_id, $key, $ticket)) {
+        return; // A newer edit must stay queued.
+    }
+    if ($ticket === '') {
+        delete_post_meta($object_id, $key);
+    }
     wp_clear_scheduled_hook('wps_sync_retry', array((int) $object_id, $type));
     delete_post_meta($object_id, '_sync_retry_attempt');
+}
+
+// An old cron entry must not replay a delivered item. Preserve outstanding v1.2 jobs.
+function wps_sync_retry($object_id, $type) {
+    if (!in_array($type, array('post', 'media'), true)) {
+        return;
+    }
+    $ticket = get_post_meta($object_id, '_sync_due_' . $type, true);
+    if (!$ticket && get_post_meta($object_id, '_sync_retry_attempt', true)) {
+        $ticket = wps_sync_mark_pending($object_id, $type, time());
+    }
+    if ($ticket) {
+        wps_sync_run_ticket($object_id, $type, $ticket);
+    }
+}
+
+/** Recover only previously failed GUEST publications, never a historical bulk import. */
+function wps_sync_recoverable($id) {
+    $post = get_post($id);
+    return $post && $post->post_type === 'gallery' && $post->post_status === 'publish'
+        && $post->post_password === '' && get_post_meta($id, 'gallery_main_category', true) === 'guest'
+        && get_post_meta($id, 'gallery_display_gallery', true) === '1'
+        && get_post_meta($id, '_sync_retry_attempt', true)
+        && !get_post_meta($id, '_sync_due_post', true)
+        && !wp_next_scheduled('wps_sync_retry', array((int) $id, 'post'))
+        && !wps_sync_is_syncing($id);
+}
+
+function wps_sync_recover_guest($id) {
+    return wps_sync_serial(function () use ($id) {
+        wp_cache_delete($id, 'post_meta');
+        wp_cache_delete($id, 'posts');
+        if (!wps_sync_recoverable($id)) {
+            return false;
+        }
+        $data = wps_sync_get_post_data($id);
+        if (empty($data['thumbnail_id']) || !wps_sync_ensure_remote_media($data['thumbnail_id'])) {
+            return false;
+        }
+        $data['missing_guest_only'] = true;
+        $result = wps_sync_remote_request('post', 'POST', $data);
+        if (empty($result['success']) || (int) ($result['post_id'] ?? 0) !== $id) {
+            return false;
+        }
+        // No automatic, unrestricted replay of a manual recovery.
+        delete_post_meta($id, '_sync_retry_attempt');
+        return true;
+    });
+}
+
+function wps_sync_tools_menu() {
+    add_management_page('店舗間同期', '店舗間同期', 'manage_options', 'wps-sync-status', 'wps_sync_tools');
+}
+
+function wps_sync_tools() {
+    if (!current_user_can('manage_options')) {
+        wp_die('権限がありません。');
+    }
+    echo '<div class="wrap"><h1>店舗間同期</h1>';
+    if (isset($_GET['recovered'])) {
+        echo '<p>' . (absint($_GET['recovered']) ? '相手店舗が受信しました。' : '未完了です。相手側の登録状況と通信を確認してください。') . '</p>';
+    }
+    $next = wp_next_scheduled('wps_sync_drain');
+    echo '<p>次の自動チェック予定　' . ($next ? esc_html(wp_date('Y/m/d H:i:s', $next)) : '予約なし') . '</p>';
+    echo '<p>再送待ちは自動で処理します。以前の同期で予約が失われた公開中のGUESTのみ、相手側に未登録の場合に限り復旧できます。</p>';
+    $posts = get_posts(array(
+        'post_type' => 'gallery', 'post_status' => 'publish', 'posts_per_page' => 100,
+        'meta_query' => array('relation' => 'OR',
+            array('key' => '_sync_due_post', 'compare' => 'EXISTS'),
+            array('key' => '_sync_retry_attempt', 'compare' => 'EXISTS')),
+    ));
+    echo '<table class="widefat striped"><thead><tr><th>記事ID</th><th>公開ギャラリー</th><th>同期状況</th></tr></thead><tbody>';
+    foreach ($posts as $post) {
+        $id = (int) $post->ID;
+        if (!current_user_can('edit_post', $id)) {
+            continue;
+        }
+        echo '<tr><td>' . $id . '</td><td>' . esc_html($post->post_title) . '</td><td>';
+        if (wps_sync_recoverable($id)) {
+            echo '<form action="' . esc_url(admin_url('admin-post.php')) . '" method="post">';
+            wp_nonce_field('wps_sync_recover_' . $id);
+            echo '<input type="hidden" name="action" value="wps_sync_recover"><input type="hidden" name="id" value="' . $id . '">';
+            submit_button('未登録分を復旧 #' . $id, 'secondary', 'submit', false);
+            echo '</form>';
+        } else {
+            echo get_post_meta($id, '_sync_due_post', true) || wp_next_scheduled('wps_sync_retry', array($id, 'post'))
+                ? '送信中・再送待ち' : '要確認';
+        }
+        echo '</td></tr>';
+    }
+    echo '</tbody></table><p>対象は新しい順に最大100件です。空欄の場合は該当する未完了記録がありません。</p></div>';
+}
+
+function wps_sync_recover_action() {
+    $id = absint($_POST['id'] ?? 0);
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !$id || !current_user_can('manage_options') || !current_user_can('edit_post', $id)) {
+        wp_die('操作できません。', '', array('response' => 403));
+    }
+    check_admin_referer('wps_sync_recover_' . $id);
+    $ok = wps_sync_recover_guest($id);
+    wp_safe_redirect(admin_url('tools.php?page=wps-sync-status&recovered=' . (int) $ok));
+    exit;
 }
 
 /** ローカル保存の成功と、相手サイトへの同期完了を区別して表示する。 */
@@ -141,27 +372,8 @@ function wps_sync_admin_notice() {
     }
     $type = $post->post_type === 'attachment' ? 'media' : 'post';
     if (($type === 'media' || in_array($post->post_type, WPS_SYNC_POST_TYPES, true)) &&
-        wp_next_scheduled('wps_sync_retry', array($post_id, $type))) {
+        (get_post_meta($post_id, '_sync_due_' . $type, true) || wp_next_scheduled('wps_sync_retry', array($post_id, $type)))) {
         echo '<div class="notice notice-warning"><p>' . esc_html('このサイトへの保存は完了していますが、相手サイトへの同期はまだ完了していません。自動で再試行します。画像が欠けたままの場合は、同期設定や通信エラーを確認してください。') . '</p></div>';
-    }
-}
-
-/** 保存済みの古いペイロードではなく、最新の投稿・画像を再送する。 */
-function wps_sync_retry($object_id, $type) {
-    $post = get_post($object_id);
-    if (!$post || $post->post_status === 'trash' ||
-        ($type === 'media' ? $post->post_type !== 'attachment' : !in_array($post->post_type, WPS_SYNC_POST_TYPES, true))) {
-        wps_sync_clear_retry($object_id, $type);
-        return;
-    }
-    if (wps_sync_is_syncing($object_id)) {
-        wps_sync_schedule_retry($object_id, $type);
-        return;
-    }
-    if ($type === 'media') {
-        wps_sync_media($object_id);
-    } else {
-        wps_sync_post($object_id, $post, true);
     }
 }
 
@@ -265,6 +477,15 @@ function wps_sync_remote_request($endpoint, $method = 'POST', $data = array(), $
             return json_decode($response_body, true);
         }
 
+        // Respect the receiver's cooldown. No immediate retry or response body in logs.
+        if ($response_code === 429) {
+            $retry = wp_remote_retrieve_header($response, 'retry-after');
+            $delay = is_numeric($retry) ? (int) $retry : (int) strtotime((string) $retry) - time();
+            update_option('wps_sync_pause_until', time() + max(60, min(86400, $delay)), false);
+            error_log('WPS Sync: HTTP 429, deferred ' . $method . ' ' . $endpoint);
+            return false;
+        }
+
         // 5xxはリモート側の一時的な障害の可能性があるためリトライ
         if ($response_code >= 500 && $attempt < $max_attempts) {
             error_log('WPS Sync Warning (attempt ' . $attempt . '/' . $max_attempts . '): HTTP ' . $response_code . ' | URL: ' . $url);
@@ -281,7 +502,7 @@ function wps_sync_remote_request($endpoint, $method = 'POST', $data = array(), $
             }
         }
 
-        error_log('WPS Sync Error: HTTP ' . $response_code . ' | URL: ' . $url . ' | Response: ' . $response_body);
+        error_log('WPS Sync Error: HTTP ' . $response_code . ' | ' . $method . ' ' . $endpoint);
         return false;
     }
 
@@ -339,7 +560,7 @@ function wps_sync_post($post_id, $post, $update) {
         return;
     }
     
-    wps_sync_schedule_retry($post_id, 'post');
+    $ticket = wps_sync_schedule_retry($post_id, 'post');
     $success = false;
     // 同期フラグをセット
     wps_sync_set_syncing($post_id, true);
@@ -362,7 +583,7 @@ function wps_sync_post($post_id, $post, $update) {
         // エラーが発生しても必ず同期フラグを解除
         wps_sync_set_syncing($post_id, false);
         if ($success) {
-            wps_sync_clear_retry($post_id, 'post');
+            wps_sync_clear_retry($post_id, 'post', $ticket);
         }
     }
     return $success;
@@ -480,7 +701,7 @@ function wps_sync_media($attachment_id) {
         return false;
     }
     
-    wps_sync_schedule_retry($attachment_id, 'media');
+    $ticket = wps_sync_schedule_retry($attachment_id, 'media');
     $success = false;
     // 同期フラグをセット
     wps_sync_set_syncing($attachment_id, true);
@@ -500,7 +721,7 @@ function wps_sync_media($attachment_id) {
         // エラーが発生しても必ず同期フラグを解除
         wps_sync_set_syncing($attachment_id, false);
         if ($success) {
-            wps_sync_clear_retry($attachment_id, 'media');
+            wps_sync_clear_retry($attachment_id, 'media', $ticket);
         }
     }
     return $success;
@@ -815,6 +1036,14 @@ function wps_sync_rest_post($request) {
     }
 
     $existing = get_post($post_id);
+    // An editor creates an empty auto-draft on both sites before publication.
+    // Manual recovery may only fill that placeholder or a completely missing ID.
+    if (!empty($data['missing_guest_only']) &&
+        ($post_type !== 'gallery' || ($data['post_status'] ?? '') !== 'publish' ||
+         ($data['meta']['gallery_main_category'] ?? '') !== 'guest' ||
+         ($existing && $existing->post_status !== 'auto-draft'))) {
+        return new WP_Error('already_present', 'The destination is not empty', array('status' => 409));
+    }
     if ($existing && $existing->post_type !== $post_type) {
         return new WP_Error('id_conflict', 'ID belongs to another post type', array('status' => 409));
     }
